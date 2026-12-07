@@ -391,3 +391,22 @@ del { opacity: .55; }
 @media (min-width: 48rem) {
   .kpis { grid-template-columns: repeat(4, 1fr); }
 }
+
+/* ---- webhooks -------------------------------------------------------------- */
+fieldset.events { border: none; padding: 0; margin: .9rem 0 0; min-width: 0; }
+fieldset.events legend { padding: 0; font-size: .8rem; font-weight: 550; color: var(--muted); }
+label.check {
+  display: flex; align-items: flex-start; gap: .6rem;
+  margin-top: .55rem; font-weight: 400; color: var(--ink); cursor: pointer;
+}
+form.card label.check + label.check { margin-top: .55rem; }
+label.check input {
+  width: 1.05rem; height: 1.05rem; min-height: 0; flex: none;
+  margin: .2rem 0 0; padding: 0; accent-color: var(--blue);
+}
+label.check code { font-size: .82rem; font-weight: 600; }
+label.check small { display: block; font-size: .78rem; color: var(--muted); }
+.hook-edit { margin-top: .6rem; }
+.hook-edit summary { cursor: pointer; font-size: .8rem; font-weight: 550; color: var(--blue); }
+.hook-edit form { margin-top: .7rem; }
+.hook-edit form > label + label { margin-top: .8rem; }

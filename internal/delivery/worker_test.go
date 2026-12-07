@@ -296,3 +296,25 @@ func TestTickRecordsProviderAcceptance(t *testing.T) {
 		t.Fatalf("first check not scheduled: %q", e.ProviderCheckAt)
 	}
 }
+
+func TestTickFiresStatusHooks(t *testing.T) {
+	_, _, w, ids := workerFixture(t)
+	var mu sync.Mutex
+	got := map[string][]int64{}
+	hook := func(name string) func(int64) {
+		return func(id int64) {
+			mu.Lock()
+			defer mu.Unlock()
+			got[name] = append(got[name], id)
+		}
+	}
+	w.OnSent, w.OnDeferred, w.OnPermanentFailure = hook("sent"), hook("deferred"), hook("failed")
+	if err := w.Tick(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{"sent", "deferred", "failed"} {
+		if len(got[name]) != 1 || got[name][0] != ids[i] {
+			t.Errorf("%s hook got %v, want [%d]", name, got[name], ids[i])
+		}
+	}
+}

@@ -360,6 +360,79 @@ verified for notifications to actually go out) in these cases:
 All of the above run on a one-minute internal ticker; none of it blocks
 sending.
 
+## Webhooks
+
+Besides emailing the admin, doevoe can POST events to your own endpoints.
+Add them under **Webhooks** in the admin UI: a URL, the events it should
+receive, and optionally one domain to scope it to (a scoped webhook only gets
+that domain's events). Each webhook can be edited, disabled, deleted, and
+tested with a **Send test event** button; the page also shows the most recent
+deliveries with their HTTP status and any error.
+
+| Event | Fires when |
+| --- | --- |
+| `email.failed` | an email failed permanently (rejected by the recipient's server, or retries ran out) |
+| `email.deferred` | a delivery attempt failed temporarily and a retry was scheduled |
+| `email.sent` | an email was accepted by the recipient's mail server (or the relay provider) |
+| `domain.unverified` | a domain's SPF/DKIM/DMARC records stopped verifying, so its sends are refused |
+| `domain.verified` | a domain's DNS records verified |
+| `blocklist.listed` | the egress IP or a domain was newly listed on a DNS blacklist |
+| `blocklist.delisted` | a listing was removed |
+| `api_key.created` / `api_key.revoked` | an API key was created or revoked |
+
+A new webhook starts with the error events ticked (`email.failed`,
+`email.deferred`, `domain.unverified`, `blocklist.listed`).
+
+Every delivery is a JSON `POST`:
+
+```json
+{
+  "id": "evt_42",
+  "type": "email.failed",
+  "created_at": "2026-12-07T20:36:05Z",
+  "data": {
+    "id": 59, "status": "failed", "domain": "client.example",
+    "from": "hello@client.example", "to": "nobody@example.org",
+    "subject": "Invoice #42", "attempts": 1,
+    "last_error": "550 5.1.1 no such user", "smtp_code": 550,
+    "mx_host": "mx.example.org", "created_at": "2026-12-07T20:36:03Z",
+    "system": false
+  }
+}
+```
+
+`email.*` events never include the body or attachments; `system` is `true`
+for doevoe's own notification emails. `email.deferred` adds
+`next_attempt_at`, `email.sent` adds `sent_at`. The other events carry
+`{domain, verified, spf, dkim, dmarc}`, `{target, zone, listed}` or
+`{name, domain}`.
+
+**Verifying a delivery.** Each webhook has a signing secret (`whsec_…`),
+shown once when it is created. Requests carry
+`X-Doevoe-Signature: t=<unix time>,v1=<hex>`, where `v1` is the HMAC-SHA256 of
+`<t>.<raw request body>` keyed with the secret. Recompute it and compare, and
+reject a `t` that is too old to block replays:
+
+```ts
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+function verify(rawBody: string, header: string, secret: string) {
+  const { t, v1 } = Object.fromEntries(header.split(",").map((p) => p.split("=")));
+  const want = createHmac("sha256", secret).update(`${t}.${rawBody}`).digest("hex");
+  return v1?.length === want.length && timingSafeEqual(Buffer.from(v1), Buffer.from(want))
+    && Math.abs(Date.now() / 1000 - Number(t)) < 300;
+}
+```
+
+**Delivery guarantees.** Events are written to a queue in the database when
+they happen, so a restart or an endpoint outage delays them rather than
+losing them. Any `2xx` within 10 seconds counts as delivered; anything else
+(including a redirect, which is not followed) is retried after 1m, 5m, 30m,
+2h and 6h, then marked failed. Delivery is at-least-once and unordered —
+dedupe on `id` (also sent as `X-Doevoe-Delivery`), which is stable across
+retries. A disabled webhook records no new events; ones already queued for it
+wait until it is enabled again. The delivery log is kept for 30 days.
+
 ## Blacklist monitoring
 
 Every hour, doevoe checks its egress IP against Spamhaus ZEN, SpamCop, and

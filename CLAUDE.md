@@ -122,6 +122,16 @@ struct fields, not interfaces/DI framework):
   a normal `store.Email` through the same delivery pipeline (`Notifier.enqueue`), which
   fail-safe skips (no error) if the system domain isn't verified, and never queues about the
   permanent failure of a notification itself (`IsSystem` loop guard in `PermanentFailure`).
+- **`internal/webhook`** — outgoing webhooks, in two halves that only meet in the store.
+  `Emitter` is called inline from the worker hooks (`OnSent`/`OnDeferred`/`OnPermanentFailure`),
+  `domains.VerifyNotify`, the blocklist loop and the key hooks (all chained in `main.go`); it
+  only inserts `webhook_deliveries` rows — no network I/O, no returned errors (fail-open, like
+  notifications). `Dispatcher` drains that outbox: HMAC-signs, POSTs, retries on its own
+  `Schedule`. There is no 'sending' claim state — a single loop finishes each batch before
+  the next; read the comment on `store.DueWebhookDeliveries` before adding a second
+  dispatcher. `webhook.Events` is the one catalog the admin form and validation share;
+  adding an event means adding it there, an `Emitter` method, and a row in the README table.
+  Webhooks are managed on `/admin/webhooks` (`admin/webhooks.go`).
 - **`internal/config`** — all configuration is env vars read once at startup; five are
   required and missing any of them is a hard exit (see README's Configuration table for the
   full list and defaults).

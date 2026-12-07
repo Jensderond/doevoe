@@ -26,6 +26,7 @@ import (
 	"doevoe/internal/dnscheck"
 	"doevoe/internal/domains"
 	"doevoe/internal/store"
+	"doevoe/internal/webhook"
 )
 
 //go:embed templates/*.html static/*
@@ -44,6 +45,12 @@ type Admin struct {
 	SystemDomain               string
 	OnKeyCreated, OnKeyRevoked func(name, domainName string)
 	CheckDomain                func(ctx context.Context, d *store.Domain) dnscheck.Result
+	// OnDomainVerification fires when a manual Verify flipped a domain's
+	// verified state (see domains.VerifyNotify). Nil-safe.
+	OnDomainVerification func(d *store.Domain, verified bool)
+	// Webhooks queues the "Send test event" delivery. Nil (as in most tests)
+	// makes that one button answer 500; managing webhooks needs only Store.
+	Webhooks *webhook.Emitter
 
 	// loginFailDelay is slept before responding to a failed login attempt,
 	// to throttle password-guessing. Defaults to 1s (see New); tests set it
@@ -82,6 +89,12 @@ func (a *Admin) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /admin/keys", a.auth(a.listKeys))
 	mux.Handle("POST /admin/keys", a.auth(a.createKey))
 	mux.Handle("POST /admin/keys/{id}/revoke", a.auth(a.revokeKey))
+	mux.Handle("GET /admin/webhooks", a.auth(a.listWebhooks))
+	mux.Handle("POST /admin/webhooks", a.auth(a.createWebhook))
+	mux.Handle("POST /admin/webhooks/{id}", a.auth(a.updateWebhook))
+	mux.Handle("POST /admin/webhooks/{id}/enabled", a.auth(a.setWebhookEnabled))
+	mux.Handle("POST /admin/webhooks/{id}/test", a.auth(a.testWebhook))
+	mux.Handle("POST /admin/webhooks/{id}/delete", a.auth(a.deleteWebhook))
 }
 
 func (a *Admin) login(w http.ResponseWriter, r *http.Request) {
@@ -147,8 +160,9 @@ var navSection = map[string]string{
 	"dashboard": "dashboard",
 	"emails":    "emails", "email": "emails",
 	"domains": "domains", "domain": "domains",
-	"keys":  "keys",
-	"dmarc": "dmarc",
+	"keys":     "keys",
+	"dmarc":    "dmarc",
+	"webhooks": "webhooks",
 }
 
 func (a *Admin) renderStatus(w http.ResponseWriter, r *http.Request, status int, page string, data any) {
@@ -763,7 +777,7 @@ func (a *Admin) verifyDomain(w http.ResponseWriter, r *http.Request) {
 	// domains.Verify owns the indeterminate-result guard (never persist a
 	// transient resolver failure); the admin page redirects back regardless
 	// of outcome, matching prior behavior.
-	domains.Verify(r.Context(), a.Store, a.CheckDomain, d)
+	domains.VerifyNotify(r.Context(), a.Store, a.CheckDomain, d, a.OnDomainVerification)
 	http.Redirect(w, r, fmt.Sprintf("/admin/domains/%d", d.ID), http.StatusSeeOther)
 }
 
