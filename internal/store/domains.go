@@ -38,8 +38,10 @@ func (d *Domain) Relayed() bool { return d.Provider == ProviderEmailEU }
 
 // CanSend is the fail-closed send gate. A direct domain needs doevoe's DNS
 // records verified. A relayed domain does not: its SPF/DKIM point at the
-// provider, so doevoe's own check can never pass for it, and the provider
-// verifies the domain itself (and refuses the send if it isn't). All doevoe
+// provider, so doevoe's own check usually doesn't pass for it, and the provider
+// verifies the domain itself (and refuses the send if it isn't). (When
+// doevoe's records are published too, Verified is what lets an email the
+// provider couldn't deliver fall back to direct delivery — relaysync.go.) All doevoe
 // can require up front is that a key is configured.
 func (d *Domain) CanSend() bool {
 	if d.Relayed() {

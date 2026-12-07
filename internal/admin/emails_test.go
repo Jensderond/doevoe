@@ -587,3 +587,24 @@ func TestHumanSize(t *testing.T) {
 		}
 	}
 }
+
+// For an email handed to email.eu the detail page has to say what email.eu
+// did with it, and that doevoe took over: the status chip can't.
+func TestEmailDetailShowsProviderOutcome(t *testing.T) {
+	s, srv, c := adminFixture(t)
+	login(t, srv, c, "hunter2")
+	d, _ := s.CreateDomain("example.com", "mail1", "PEM")
+	id, _ := s.EnqueueEmail(&store.Email{DomainID: d.ID, From: "a@example.com", To: "u@dest.test", Subject: "s", BodyText: "b"})
+	s.MarkRelayed(id, store.Now(), "msg-1", store.Now())
+	page := srv.URL + "/admin/emails/" + strconv.FormatInt(id, 10)
+	if body := getBody(t, c, page); !strings.Contains(body, "waiting for the delivery result") {
+		t.Errorf("pending outcome not shown:\n%s", body)
+	}
+	if ok, err := s.FallbackRelayed(id, store.ProviderBounced, "email.eu bounced: 550 5.7.1 blocked", store.Now()); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	body := getBody(t, c, page)
+	if !strings.Contains(body, "being delivered directly by doevoe instead") || !strings.Contains(body, "550 5.7.1 blocked") {
+		t.Errorf("fallback not shown:\n%s", body)
+	}
+}

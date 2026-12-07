@@ -48,6 +48,11 @@ type Result struct {
 	// server never advertised STARTTLS and when it did but the handshake
 	// failed and delivery fell back to plaintext.
 	TLS bool
+	// ProviderID is the id a provider's API gave the message it accepted
+	// (relay.go). Set, it tells the worker that acceptance isn't the end of
+	// the story: the provider still has to deliver it, and the status sync
+	// (relaysync.go) follows up under this id.
+	ProviderID string
 }
 
 // defaultOverallTimeout is the hard per-Send deadline applied when

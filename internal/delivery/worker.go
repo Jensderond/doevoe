@@ -149,7 +149,13 @@ func (w *Worker) process(ctx context.Context, e *store.Email, now time.Time) {
 	w.recordAttempt(e, res.Code, res.MXHost, res.Response, res.Duration.Milliseconds())
 
 	if res.Err == nil {
-		if err := w.Store.MarkSent(e.ID, store.Now()); err != nil {
+		var err error
+		if res.ProviderID != "" {
+			err = w.Store.MarkRelayed(e.ID, store.Now(), res.ProviderID, store.FmtTime(time.Now().Add(firstProviderCheck)))
+		} else {
+			err = w.Store.MarkSent(e.ID, store.Now())
+		}
+		if err != nil {
 			slog.Error("mark sent", "email", e.ID, "err", err)
 		}
 		return

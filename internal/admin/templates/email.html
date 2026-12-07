@@ -12,6 +12,7 @@
     <div><dt>Domain</dt><dd>{{.Domain.Name}}</dd></div>
     <div><dt>Created</dt><dd>{{.Email.CreatedAt}}</dd></div>
     {{with .Email.SentAt}}<div><dt>Sent</dt><dd>{{.}}</dd></div>{{end}}
+    {{with .ProviderNote}}<div><dt>email.eu</dt><dd>{{.}}</dd></div>{{end}}
     {{if eq .Email.Status "queued"}}<div><dt>Retry at</dt><dd>{{.Email.NextAttemptAt}}</dd></div>{{end}}
     {{with .Email.LastError}}<div class="is-error"><dt>Last error</dt><dd>{{.}}</dd></div>{{end}}
   </dl>
