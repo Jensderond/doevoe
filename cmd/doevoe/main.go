@@ -29,6 +29,7 @@ import (
 	"doevoe/internal/mcpserver"
 	"doevoe/internal/notify"
 	"doevoe/internal/store"
+	"doevoe/internal/webhook"
 )
 
 func main() {
@@ -57,11 +58,31 @@ func main() {
 	// attempt log, failure notifications) is shared.
 	emailEU := delivery.NewEmailEU()
 	send := delivery.Route(sender.Send, emailEU.Send)
-	worker := &delivery.Worker{Store: s, Send: send, OnPermanentFailure: notifier.PermanentFailure}
+	// Webhooks: the emitter only writes outbox rows (safe to call inline from
+	// the worker and the loops below); the dispatcher goroutine started further
+	// down does the HTTP. Where an event already had a notification hook, the
+	// two are chained here rather than teaching either package about the other.
+	hooks := &webhook.Emitter{Store: s}
+	permanentFailure := func(emailID int64) {
+		notifier.PermanentFailure(emailID)
+		hooks.EmailFailed(emailID)
+	}
+	worker := &delivery.Worker{Store: s, Send: send,
+		OnSent: hooks.EmailSent, OnDeferred: hooks.EmailDeferred,
+		OnPermanentFailure: permanentFailure}
 	// The provider accepting an email isn't it being delivered: relaySync
 	// reads the outcome back, and requeues for direct delivery (or reports
-	// the failure) when the provider couldn't deliver.
-	relaySync := &delivery.RelaySync{Store: s, Status: emailEU.Status, OnPermanentFailure: notifier.PermanentFailure}
+	// the failure) when the provider couldn't deliver. A failure it reports
+	// fires the same email.failed webhook as one from the worker.
+	relaySync := &delivery.RelaySync{Store: s, Status: emailEU.Status, OnPermanentFailure: permanentFailure}
+	keyCreated := func(name, domainName string) {
+		notifier.KeyCreated(name, domainName)
+		hooks.KeyCreated(name, domainName)
+	}
+	keyRevoked := func(name, domainName string) {
+		notifier.KeyRevoked(name, domainName)
+		hooks.KeyRevoked(name, domainName)
+	}
 
 	checkDomain := func(ctx context.Context, d *store.Domain) dnscheck.Result {
 		pub, err := dkimkeys.PublicB64FromPrivatePEM(d.DKIMPrivateKey)
@@ -84,8 +105,10 @@ func main() {
 
 	adm := admin.New(s, cfg.AdminPassword, cfg.EgressIP, cfg.AdminEmail, cfg.Hostname)
 	adm.CheckDomain = checkDomain
-	adm.OnKeyCreated = notifier.KeyCreated
-	adm.OnKeyRevoked = notifier.KeyRevoked
+	adm.OnKeyCreated = keyCreated
+	adm.OnKeyRevoked = keyRevoked
+	adm.OnDomainVerification = hooks.DomainVerification
+	adm.Webhooks = hooks
 	adm.SystemDomain = systemDomain
 	adm.DMARCRua = reportAddr
 
@@ -97,7 +120,8 @@ func main() {
 			Store: s, CheckDomain: checkDomain,
 			EgressIP: cfg.EgressIP, DMARCRua: reportAddr,
 			SystemDomain: systemDomain, Hostname: cfg.Hostname,
-			OnKeyCreated: notifier.KeyCreated, OnKeyRevoked: notifier.KeyRevoked,
+			OnKeyCreated: keyCreated, OnKeyRevoked: keyRevoked,
+			OnDomainVerification: hooks.DomainVerification,
 		}
 		mux.Handle("/mcp", mcpserver.Handler(m, cfg.MCPToken))
 		slog.Info("mcp endpoint enabled", "path", "/mcp")
@@ -155,12 +179,17 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		recheckDNSLoop(ctx, s, checkDomain) // hourly re-verification per spec
+		recheckDNSLoop(ctx, s, checkDomain, hooks.DomainVerification) // hourly re-verification per spec
 	}()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		hourlyMaintenanceLoop(ctx, s, notifier, cfg.EgressIP)
+		hourlyMaintenanceLoop(ctx, s, notifier, hooks, cfg.EgressIP)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		(&webhook.Dispatcher{Store: s}).Run(ctx)
 	}()
 
 	srv := &http.Server{
@@ -197,7 +226,8 @@ func main() {
 // recheckDNSLoop periodically re-verifies each domain's SPF/DKIM/DMARC
 // records so that a domain that later loses (or gains) correct DNS records
 // reflects that in the admin UI without requiring a manual "verify" click.
-func recheckDNSLoop(ctx context.Context, s *store.Store, check func(context.Context, *store.Domain) dnscheck.Result) {
+func recheckDNSLoop(ctx context.Context, s *store.Store, check func(context.Context, *store.Domain) dnscheck.Result,
+	onChange func(d *store.Domain, verified bool)) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
@@ -213,8 +243,9 @@ func recheckDNSLoop(ctx context.Context, s *store.Store, check func(context.Cont
 				// domains.Verify owns the indeterminate-result guard: a
 				// transient resolver failure (or an unparsable DKIM key)
 				// is never persisted, so it can't flip an already-verified
-				// domain to unverified on a mere blip.
-				domains.Verify(ctx, s, check, d)
+				// domain to unverified on a mere blip. VerifyNotify adds the
+				// verified/unverified webhook on a genuine flip.
+				domains.VerifyNotify(ctx, s, check, d, onChange)
 			}
 		}
 	}
@@ -229,7 +260,7 @@ func recheckDNSLoop(ctx context.Context, s *store.Store, check func(context.Cont
 // Unlike recheckDNSLoop it runs once shortly after boot: there is no manual
 // "check now" trigger for blacklists (domain verify covers DNS records), so
 // without the initial run a fresh install would show nothing for an hour.
-func hourlyMaintenanceLoop(ctx context.Context, s *store.Store, n *notify.Notifier, egressIP string) {
+func hourlyMaintenanceLoop(ctx context.Context, s *store.Store, n *notify.Notifier, hooks *webhook.Emitter, egressIP string) {
 	run := func() {
 		domains, err := s.ListDomains()
 		if err != nil {
@@ -267,9 +298,11 @@ func hourlyMaintenanceLoop(ctx context.Context, s *store.Store, n *notify.Notifi
 			case "listed":
 				slog.Warn("blocklist: newly listed", "target", st.Target, "zone", st.Zone, "response", st.Response)
 				n.BlocklistHit(st.Target, st.Zone)
+				hooks.Blocklist(st.Target, st.Zone, true)
 			case "cleared":
 				slog.Info("blocklist: delisted", "target", st.Target, "zone", st.Zone)
 				n.BlocklistCleared(st.Target, st.Zone)
+				hooks.Blocklist(st.Target, st.Zone, false)
 			}
 		}
 

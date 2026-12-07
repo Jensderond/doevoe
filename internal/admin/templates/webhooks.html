@@ -1,0 +1,99 @@
+{{define "content"}}
+<h1>Webhooks</h1>
+<p class="lede">doevoe POSTs a signed JSON event to each URL below when something it subscribes to
+   happens. A failed delivery is retried for about nine hours ({{.MaxAttempts}} attempts) before it is given up on.</p>
+
+{{with .NewSecret}}
+<div class="card token-callout">
+  <strong>Webhook created &mdash; copy its signing secret now, it will not be shown again:</strong>
+  <div class="dns-record">{{.}}</div>
+</div>
+{{end}}
+
+<div class="list">
+{{range .Webhooks}}{{$hook := .}}
+<div class="row">
+  <div class="row-top">
+    <span class="addr">{{.URL}}</span>
+    {{if not .Enabled}}<span class="chip canceled">disabled</span>{{end}}
+  </div>
+  <div class="row-meta">
+    <span>{{with .DomainName}}{{.}}{{else}}All domains{{end}}</span>
+    {{range .Events}}<span>{{.}}</span>{{end}}
+  </div>
+  <details class="hook-edit">
+    <summary>Edit</summary>
+    <form method="post" action="/admin/webhooks/{{.ID}}" hx-boost="false">
+      <label>URL <input type="url" name="url" value="{{.URL}}" required></label>
+      <label>Domain
+        <select name="domain_id">
+          <option value="0">All domains</option>
+          {{range $.Domains}}<option value="{{.ID}}"{{if eq .ID $hook.DomainID}} selected{{end}}>{{.Name}}</option>{{end}}
+        </select>
+      </label>
+      {{template "event-options" .Options}}
+      <div class="actions"><button type="submit" class="primary">Save</button></div>
+    </form>
+  </details>
+  <div class="actions">
+    {{if .Enabled}}
+    <form method="post" action="/admin/webhooks/{{.ID}}/test" hx-boost="false"><button type="submit">Send test event</button></form>
+    <form method="post" action="/admin/webhooks/{{.ID}}/enabled" hx-boost="false"><input type="hidden" name="enabled" value="0"><button type="submit">Disable</button></form>
+    {{else}}
+    <form method="post" action="/admin/webhooks/{{.ID}}/enabled" hx-boost="false"><input type="hidden" name="enabled" value="1"><button type="submit">Enable</button></form>
+    {{end}}
+    <form method="post" action="/admin/webhooks/{{.ID}}/delete" hx-boost="false"><button type="submit" class="danger">Delete</button></form>
+  </div>
+</div>
+{{else}}
+<p class="empty">No webhooks yet.</p>
+{{end}}
+</div>
+
+<h2>Add a webhook</h2>
+<form method="post" action="/admin/webhooks" class="card" hx-boost="false">
+  <label>URL <input type="url" name="url" placeholder="https://app.example.com/hooks/doevoe" required></label>
+  <label>Domain
+    <select name="domain_id">
+      <option value="0">All domains</option>
+      {{range .Domains}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
+    </select>
+  </label>
+  {{template "event-options" .NewOptions}}
+  <div class="actions"><button type="submit" class="primary">Create webhook</button></div>
+</form>
+
+<h2>Recent deliveries</h2>
+<div class="list">
+{{range .Deliveries}}
+<div class="row">
+  <div class="row-top">
+    <span class="addr">{{.Event}}</span>
+    <span class="chip {{.Chip}}">{{if .Retrying}}retrying{{else}}{{.Status}}{{end}}</span>
+  </div>
+  <div class="row-meta">
+    <span>{{.URL}}</span>
+    <span>{{.CreatedAt}}</span>
+    {{if .ResponseCode}}<span>HTTP {{.ResponseCode}}</span>{{end}}
+    {{if .Attempts}}<span>{{.Attempts}} attempt(s)</span>{{end}}
+    {{if .Retrying}}<span>next try {{.NextAttemptAt}}</span>{{end}}
+  </div>
+  {{with .LastError}}<div class="row-err">{{.}}</div>{{end}}
+</div>
+{{else}}
+<p class="empty">Nothing delivered yet.</p>
+{{end}}
+</div>
+{{end}}
+
+{{define "event-options"}}
+<fieldset class="events">
+  <legend>Events</legend>
+  {{range .}}
+  <label class="check">
+    <input type="checkbox" name="events" value="{{.Name}}"{{if .Checked}} checked{{end}}>
+    <span><code>{{.Name}}</code><small>{{.Description}}</small></span>
+  </label>
+  {{end}}
+</fieldset>
+{{end}}

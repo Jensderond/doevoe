@@ -57,6 +57,26 @@ func Verify(ctx context.Context, st *store.Store, check CheckFunc, d *store.Doma
 	return res, true, nil
 }
 
+// VerifyNotify is Verify plus a transition callback: onChange (optional) is
+// called with the domain's new state when a persisted check flipped
+// d.Verified(). An indeterminate check persists nothing and so can never
+// report a change — the same guard that keeps a DNS blip from failing sends
+// keeps it from firing a "domain unverified" webhook. d is updated in place
+// to the persisted flags before the callback, so the callback sees which of
+// the three records moved.
+func VerifyNotify(ctx context.Context, st *store.Store, check CheckFunc, d *store.Domain,
+	onChange func(d *store.Domain, verified bool)) (dnscheck.Result, bool, error) {
+	was := d.Verified()
+	res, persisted, err := Verify(ctx, st, check, d)
+	if persisted {
+		d.SPFVerified, d.DKIMVerified, d.DMARCVerified = res.SPF.OK, res.DKIM.OK, res.DMARC.OK
+		if onChange != nil && d.Verified() != was {
+			onChange(d, d.Verified())
+		}
+	}
+	return res, persisted, err
+}
+
 // SetProvider switches how d's mail is delivered. An empty apiKey keeps the
 // key already stored, so the admin form never has to echo the secret back to
 // re-save it. Choosing a provider without any key (new or stored) is refused

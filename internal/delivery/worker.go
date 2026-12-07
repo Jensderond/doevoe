@@ -20,6 +20,12 @@ type Worker struct {
 	BatchSize          int
 	PerDomainLimit     int
 	OnPermanentFailure func(emailID int64)
+	// OnSent and OnDeferred fire after the corresponding status write (sent;
+	// requeued for a retry). Like OnPermanentFailure they are optional and
+	// run inline on the delivery goroutine, so they must be quick and must
+	// not block on the network — the webhook emitter they're wired to only
+	// inserts outbox rows.
+	OnSent, OnDeferred func(emailID int64)
 }
 
 func (w *Worker) Run(ctx context.Context) {
@@ -158,6 +164,9 @@ func (w *Worker) process(ctx context.Context, e *store.Email, now time.Time) {
 		if err != nil {
 			slog.Error("mark sent", "email", e.ID, "err", err)
 		}
+		if w.OnSent != nil {
+			w.OnSent(e.ID)
+		}
 		return
 	}
 	errMsg := res.Err.Error()
@@ -194,5 +203,8 @@ func (w *Worker) retryOrFail(e *store.Email, now time.Time, errMsg string) {
 	}
 	if err := w.Store.MarkRetry(e.ID, store.FmtTime(next), errMsg); err != nil {
 		slog.Error("mark retry", "email", e.ID, "err", err)
+	}
+	if w.OnDeferred != nil {
+		w.OnDeferred(e.ID)
 	}
 }

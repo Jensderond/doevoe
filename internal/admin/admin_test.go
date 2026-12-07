@@ -17,6 +17,7 @@ import (
 
 	"doevoe/internal/dnscheck"
 	"doevoe/internal/store"
+	"doevoe/internal/webhook"
 )
 
 var fakeCheckResult dnscheck.Result
@@ -38,6 +39,7 @@ func adminFixture(t *testing.T) (*store.Store, *httptest.Server, *http.Client) {
 	a := New(s, "hunter2", "203.0.113.7", "ops@example.com", "mail.example.com")
 	a.DMARCRua = "dmarc@sys.example"
 	a.SystemDomain = "sys.example"
+	a.Webhooks = &webhook.Emitter{Store: s}
 	a.loginFailDelay = 0 // keep bad-password tests fast
 	a.CheckDomain = func(ctx context.Context, d *store.Domain) dnscheck.Result {
 		return fakeCheckResult

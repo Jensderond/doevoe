@@ -24,6 +24,9 @@ type Server struct {
 	// Notification hooks, nil-safe (same contract as admin.Admin's).
 	OnKeyCreated func(name, domainName string)
 	OnKeyRevoked func(name, domainName string)
+	// OnDomainVerification fires when verify_domain flipped a domain's
+	// verified state (see domains.VerifyNotify). Nil-safe.
+	OnDomainVerification func(d *store.Domain, verified bool)
 }
 
 // MCP builds the SDK server with all tools registered. The SDK generates

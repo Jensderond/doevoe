@@ -78,3 +78,34 @@ func TestVerifyNeverPersistsIndeterminate(t *testing.T) {
 		t.Fatal("indeterminate result flipped a verified domain")
 	}
 }
+
+func TestVerifyNotifyFiresOnlyOnPersistedFlips(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	d, _ := s.CreateDomain("example.com", "mail1", "PEM")
+
+	ok := dnscheck.RecordResult{OK: true}
+	var res dnscheck.Result
+	check := func(context.Context, *store.Domain) dnscheck.Result { return res }
+	var events []bool
+	run := func() {
+		t.Helper()
+		d, _ = s.GetDomain(d.ID)
+		if _, _, err := VerifyNotify(context.Background(), s, check, d, func(_ *store.Domain, v bool) { events = append(events, v) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res = dnscheck.Result{SPF: ok, DKIM: ok, DMARC: ok}
+	run() // unverified -> verified
+	run() // unchanged: no event
+	res = dnscheck.Result{Indeterminate: true}
+	run() // DNS blip: nothing persisted, no event
+	res = dnscheck.Result{SPF: ok, DKIM: ok}
+	run() // DMARC gone -> unverified
+	if len(events) != 2 || !events[0] || events[1] {
+		t.Fatalf("events = %v, want [true false]", events)
+	}
+}

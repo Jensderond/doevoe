@@ -144,6 +144,36 @@ CREATE TABLE IF NOT EXISTS dmarc_records (
   spf TEXT NOT NULL DEFAULT '',
   header_from TEXT NOT NULL DEFAULT ''
 );
+-- webhooks are the operator-configured HTTP endpoints; webhook_deliveries is
+-- the durable outbox the dispatcher (internal/webhook) drains. One row per
+-- (event, subscribed webhook), written when the event happens, so an endpoint
+-- that is down — or a restart — delays a delivery instead of losing it.
+-- events is a comma-separated list of event names; domain_id NULL means
+-- "events for every domain".
+CREATE TABLE IF NOT EXISTS webhooks (
+  id INTEGER PRIMARY KEY,
+  url TEXT NOT NULL,
+  secret TEXT NOT NULL,
+  events TEXT NOT NULL DEFAULT '',
+  domain_id INTEGER REFERENCES domains(id),
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id INTEGER PRIMARY KEY,
+  webhook_id INTEGER NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+  event TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  response_code INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  delivered_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook ON webhook_deliveries(webhook_id);
 CREATE INDEX IF NOT EXISTS idx_dmarc_reports_received ON dmarc_reports(received_at);
 CREATE INDEX IF NOT EXISTS idx_dmarc_records_report ON dmarc_records(report_id);
 `

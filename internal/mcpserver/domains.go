@@ -117,7 +117,7 @@ func (s *Server) verifyDomain(ctx context.Context, req *mcp.CallToolRequest, in 
 	if d == nil {
 		return nil, verifyDomainOutput{}, fmt.Errorf("domain %s is not registered; create it with create_domain first", name)
 	}
-	res, persisted, err := domains.Verify(ctx, s.Store, domains.CheckFunc(s.CheckDomain), d)
+	res, persisted, err := domains.VerifyNotify(ctx, s.Store, domains.CheckFunc(s.CheckDomain), d, s.OnDomainVerification)
 	if err != nil {
 		return nil, verifyDomainOutput{}, err
 	}
