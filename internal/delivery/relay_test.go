@@ -3,6 +3,7 @@ package delivery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -175,5 +176,73 @@ func TestRoutePicksByDomainProvider(t *testing.T) {
 	send(context.Background(), &store.Email{}, relayDomain)
 	if got != "relay" {
 		t.Errorf("relayed domain went to %s", got)
+	}
+}
+
+func statusFixture(t *testing.T, status int, answer string) (*EmailEU, *[]*http.Request) {
+	t.Helper()
+	var reqs []*http.Request
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs = append(reqs, r)
+		w.WriteHeader(status)
+		io.WriteString(w, answer)
+	}))
+	t.Cleanup(srv.Close)
+	p := NewEmailEU()
+	p.MessagesEndpoint = srv.URL + "/api/v1/messages"
+	return p, &reqs
+}
+
+func TestEmailEUStatus(t *testing.T) {
+	p, reqs := statusFixture(t, 200, `{"id":"7f3c","recipients":[{"address":"Anna@Dest.test","status":"bounced","attempts":1,
+		"last_reply":"550 5.7.1 blocked"}],"events":[{"recipient":"anna@dest.test","type":"bounce","hard":true,"detail":"other","at":"2026-12-06T07:56:57Z"}]}`)
+	st, err := p.Status(context.Background(), "eu_secret", "7f3c", "anna@dest.test")
+	if err != nil || st.Status != "bounced" || st.Reply != "550 5.7.1 blocked" {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+	r := (*reqs)[0]
+	if r.Method != "GET" || r.URL.Path != "/api/v1/messages/7f3c" || r.Header.Get("Authorization") != "Bearer eu_secret" {
+		t.Fatalf("request: %s %s %q", r.Method, r.URL.Path, r.Header.Get("Authorization"))
+	}
+}
+
+func TestEmailEUStatusFallsBackToEventDetail(t *testing.T) {
+	p, _ := statusFixture(t, 200, `{"recipients":[{"address":"anna@dest.test","status":"suppressed","last_reply":null}],
+		"events":[{"recipient":"anna@dest.test","type":"suppressed","detail":"hard bounce 3 days ago"}]}`)
+	st, err := p.Status(context.Background(), "k", "id", "anna@dest.test")
+	if err != nil || st.Status != "suppressed" || st.Reply != "hard bounce 3 days ago" {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+}
+
+func TestEmailEUStatusErrors(t *testing.T) {
+	p, _ := statusFixture(t, 404, `{"error":{"code":"not_found","message":"no such message"}}`)
+	_, err := p.Status(context.Background(), "k", "id", "anna@dest.test")
+	var re *RelayError
+	if !errors.As(err, &re) || re.Status != 404 || re.Code != "not_found" {
+		t.Fatalf("err: %v", err)
+	}
+	p, _ = statusFixture(t, 200, `{"recipients":[]}`)
+	if _, err := p.Status(context.Background(), "k", "id", "anna@dest.test"); err == nil {
+		t.Fatal("a message without the recipient must not read as an outcome")
+	}
+}
+
+func TestEmailEUSendReportsProviderID(t *testing.T) {
+	p, _ := relayFixture(t, 202, `{"id":"7f3c","status":"queued"}`)
+	if res := p.Send(context.Background(), relayEmail(), relayDomain); res.ProviderID != "7f3c" {
+		t.Fatalf("result: %+v", res)
+	}
+}
+
+func TestIdempotencyKeyChangesWithRelaySeq(t *testing.T) {
+	e := relayEmail()
+	first := idempotencyKey(e, []byte("b"))
+	if first != idempotencyKey(e, []byte("b")) || !strings.HasPrefix(first, "doevoe-42-") || strings.Contains(first, "-r") {
+		t.Fatalf("key: %s", first)
+	}
+	e.RelaySeq = 2
+	if k := idempotencyKey(e, []byte("b")); k == first || !strings.HasPrefix(k, "doevoe-42-r2-") {
+		t.Fatalf("key: %s", k)
 	}
 }

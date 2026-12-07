@@ -55,8 +55,13 @@ func main() {
 	// Route picks the last hop per domain: direct-to-MX, or email.eu's API for
 	// domains set to it in the admin UI. Everything upstream (queue, retries,
 	// attempt log, failure notifications) is shared.
-	send := delivery.Route(sender.Send, delivery.NewEmailEU().Send)
+	emailEU := delivery.NewEmailEU()
+	send := delivery.Route(sender.Send, emailEU.Send)
 	worker := &delivery.Worker{Store: s, Send: send, OnPermanentFailure: notifier.PermanentFailure}
+	// The provider accepting an email isn't it being delivered: relaySync
+	// reads the outcome back, and requeues for direct delivery (or reports
+	// the failure) when the provider couldn't deliver.
+	relaySync := &delivery.RelaySync{Store: s, Status: emailEU.Status, OnPermanentFailure: notifier.PermanentFailure}
 
 	checkDomain := func(ctx context.Context, d *store.Domain) dnscheck.Result {
 		pub, err := dkimkeys.PublicB64FromPrivatePEM(d.DKIMPrivateKey)
@@ -136,6 +141,11 @@ func main() {
 	go func() {
 		defer wg.Done()
 		worker.Run(ctx)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		relaySync.Run(ctx)
 	}()
 	wg.Add(1)
 	go func() {

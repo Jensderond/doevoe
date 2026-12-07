@@ -145,10 +145,17 @@ func (s *Server) getEmail(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 404, "not found")
 		return
 	}
-	writeJSON(w, 200, map[string]any{
+	out := map[string]any{
 		"id": e.ID, "status": e.Status, "attempts": e.Attempts,
 		"last_error": e.LastError, "created_at": e.CreatedAt, "sent_at": e.SentAt,
-	})
+	}
+	// Only for an email that went to a provider: there "sent" means the
+	// provider accepted it, and this is what the provider reported since.
+	if e.ProviderStatus != "" {
+		out["provider_status"] = e.ProviderStatus
+		out["fallback"] = e.Fallback
+	}
+	writeJSON(w, 200, out)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

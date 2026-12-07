@@ -3,6 +3,7 @@
 <div class="page-head">
   <h1>{{.Domain.Name}}</h1>
   {{if .Domain.Relayed}}<span class="chip sent">via email.eu</span>
+  {{if .Domain.Verified}}<span class="chip sent">direct fallback ready</span>{{else}}<span class="chip canceled">no direct fallback</span>{{end}}
   {{else if .Domain.Verified}}<span class="chip sent">verified</span>
   {{else}}<span class="chip failed">setup needed</span>{{end}}
 </div>
@@ -20,14 +21,17 @@
   </label>
   <p class="lede">Either way doevoe queues every email, retries it, and logs each attempt.
      With email.eu, the key must be allowed to send from <strong>{{.Domain.Name}}</strong>, and
-     an email shows as sent once email.eu has accepted it; bounces after that are in email.eu's log.</p>
+     an email shows as sent once email.eu has accepted it. doevoe then checks what email.eu did with it:
+     if email.eu couldn't deliver it, doevoe sends it directly instead when the records below are
+     verified, and otherwise marks it failed and tells you.</p>
   <div class="actions"><button type="submit" class="primary">Save delivery</button></div>
 </form>
 
 {{if .Domain.Relayed}}
 <p class="lede">This domain sends through email.eu, so its SPF and DKIM records are the ones email.eu
-   shows you, not the ones below. The records below are only needed if you switch back to
-   direct delivery.</p>
+   shows you, not the ones below. The records below are doevoe's own. Add them as well
+   (the SPF record has to be merged with email.eu's into one) to let doevoe deliver an email itself
+   when email.eu can't, and for switching back to direct delivery.</p>
 {{else}}
 <p class="lede">Add these DNS records for <strong>{{.Domain.Name}}</strong>, then press Verify.
    Sending is blocked until all three are verified.</p>
@@ -37,7 +41,7 @@
 <div class="card">
   <div class="row-top">
     <span class="domain-name">{{.Type}}</span>
-    {{if not $.Domain.Relayed}}
+    {{if or (not $.Domain.Relayed) $.Domain.LastCheckedAt}}
     {{if eq .Type "TXT (SPF)"}}{{if $.Domain.SPFVerified}}<span class="chip sent">verified</span>{{else}}<span class="chip failed">not found</span>{{end}}{{end}}
     {{if eq .Type "TXT (DKIM)"}}{{if $.Domain.DKIMVerified}}<span class="chip sent">verified</span>{{else}}<span class="chip failed">not found</span>{{end}}{{end}}
     {{if eq .Type "TXT (DMARC)"}}{{if $.Domain.DMARCVerified}}<span class="chip sent">verified</span>{{else}}<span class="chip failed">not found</span>{{end}}{{end}}

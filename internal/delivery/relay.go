@@ -22,9 +22,14 @@ import (
 // domain set to an external provider (store.Domain.Relayed), direct
 // otherwise. The worker neither knows nor cares which ran — both report a
 // Result, and Classify understands both kinds of error.
+//
+// The one exception is an email marked Fallback: the provider already took
+// it and reported it couldn't deliver it (relaysync.go), so it goes direct
+// whatever the domain says. That flag is also what guarantees it is never
+// handed to the provider a second time.
 func Route(direct, relay SendFunc) SendFunc {
 	return func(ctx context.Context, e *store.Email, d *store.Domain) Result {
-		if d.Relayed() {
+		if d.Relayed() && !e.Fallback {
 			return relay(ctx, e, d)
 		}
 		return direct(ctx, e, d)
@@ -35,6 +40,15 @@ func Route(direct, relay SendFunc) SendFunc {
 // shapes below follow its published spec
 // (https://send.email.eu/api/v1/openapi.json, NewMessage / Taken / Error).
 const emailEUEndpoint = "https://send.email.eu/api/v1/send"
+
+// emailEUMessagesEndpoint is where one message's outcome is read back
+// (GET …/messages/{id}, same spec, Message), with the same sending key.
+const emailEUMessagesEndpoint = "https://send.email.eu/api/v1/messages"
+
+// statusTimeout bounds one status lookup. It is a small GET, and the sync
+// that issues it works through its batch one at a time, so a hung request
+// must not hold up the rest for relayTimeout's two minutes.
+const statusTimeout = 20 * time.Second
 
 // relayTimeout bounds one whole HTTP exchange with the provider, upload of
 // the attachments included. Like the direct sender's OverallTimeout it has to
@@ -91,16 +105,18 @@ func (e *RelayError) Permanent() bool {
 // the fields and does both.
 //
 // "Sent" therefore means something narrower here than on the direct path:
-// the provider accepted the message (202), not a recipient MX. A bounce after
-// that point is recorded in the provider's log, not in doevoe's.
+// the provider accepted the message (202), not a recipient MX. What happens
+// after that point is read back with Status, by the sync in relaysync.go.
 type EmailEU struct {
-	Endpoint string
-	Client   *http.Client
+	Endpoint         string
+	MessagesEndpoint string
+	Client           *http.Client
 }
 
 func NewEmailEU() *EmailEU {
 	return &EmailEU{
-		Endpoint: emailEUEndpoint,
+		Endpoint:         emailEUEndpoint,
+		MessagesEndpoint: emailEUMessagesEndpoint,
 		Client: &http.Client{
 			Timeout: relayTimeout,
 			// Never follow a redirect: the request carries the sending key
@@ -228,8 +244,8 @@ func (p *EmailEU) Send(ctx context.Context, e *store.Email, d *store.Domain) Res
 	// email, but changes if an admin retry edits the recipient (a different
 	// request under a reused key is not something to rely on) and can't
 	// collide with another doevoe instance sharing the same sending key.
-	sum := sha256.Sum256(body)
-	req.Header.Set("Idempotency-Key", fmt.Sprintf("doevoe-%d-%s", e.ID, hex.EncodeToString(sum[:8])))
+	// See idempotencyKey for the one other thing that changes it.
+	req.Header.Set("Idempotency-Key", idempotencyKey(e, body))
 
 	resp, err := p.Client.Do(req)
 	if err != nil {
@@ -264,5 +280,95 @@ func (p *EmailEU) Send(ctx context.Context, e *store.Email, d *store.Domain) Res
 	if taken.Repeated {
 		response += " (already accepted on an earlier attempt)"
 	}
-	return Result{MXHost: host, Code: resp.StatusCode, Response: response, Duration: time.Since(start), TLS: true}
+	return Result{MXHost: host, Code: resp.StatusCode, Response: response, Duration: time.Since(start), TLS: true, ProviderID: taken.ID}
+}
+
+// idempotencyKey: see the comment where Send sets it. RelaySeq is the part
+// that makes an admin retry of an email the provider already took a new
+// message: without it the provider would answer "repeated" with the old id —
+// the one that bounced — and send nothing. It is left out at zero so emails
+// queued before the field existed keep the key their earlier attempts used.
+func idempotencyKey(e *store.Email, body []byte) string {
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:8])
+	if e.RelaySeq > 0 {
+		return fmt.Sprintf("doevoe-%d-r%d-%s", e.ID, e.RelaySeq, digest)
+	}
+	return fmt.Sprintf("doevoe-%d-%s", e.ID, digest)
+}
+
+// RelayStatus is what the provider reports for one recipient of a message it
+// accepted. Status is the provider's own word (queued, deferred, delivered,
+// bounced, failed, complained, suppressed, …); Reply is the receiving
+// server's last answer, or the provider's note on the event, when there is
+// one.
+type RelayStatus struct {
+	Status string
+	Reply  string
+}
+
+// Status reads back what became of message id, for the recipient rcpt. Any
+// error — the network, a non-2xx (as a *RelayError), a body without that
+// recipient — means "not known right now"; the caller asks again later and
+// never treats it as an outcome.
+func (p *EmailEU) Status(ctx context.Context, apiKey, id, rcpt string) (RelayStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(p.MessagesEndpoint, "/")+"/"+url.PathEscape(id), nil)
+	if err != nil {
+		return RelayStatus{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := p.Client.Do(req)
+	if err != nil {
+		return RelayStatus{}, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxRelayResponseBytes))
+	if resp.StatusCode != http.StatusOK {
+		re := &RelayError{Status: resp.StatusCode}
+		var eb struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &eb) == nil {
+			re.Code, re.Message = eb.Error.Code, eb.Error.Message
+		}
+		return RelayStatus{}, re
+	}
+	var m struct {
+		Recipients []struct {
+			Address   string `json:"address"`
+			Status    string `json:"status"`
+			LastReply string `json:"last_reply"`
+		} `json:"recipients"`
+		Events []struct {
+			Recipient string `json:"recipient"`
+			Detail    string `json:"detail"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return RelayStatus{}, fmt.Errorf("email.eu status: %w", err)
+	}
+	// doevoe sends one recipient per message, so a single entry is that
+	// recipient however the provider spells the address.
+	for _, r := range m.Recipients {
+		if len(m.Recipients) > 1 && !strings.EqualFold(r.Address, rcpt) {
+			continue
+		}
+		st := RelayStatus{Status: r.Status, Reply: r.LastReply}
+		if st.Reply == "" {
+			// No server reply (a suppression never reached one): fall back
+			// to the provider's note on this recipient's latest event.
+			for _, ev := range m.Events {
+				if ev.Detail != "" && (ev.Recipient == "" || strings.EqualFold(ev.Recipient, r.Address)) {
+					st.Reply = ev.Detail
+				}
+			}
+		}
+		return st, nil
+	}
+	return RelayStatus{}, fmt.Errorf("email.eu status: message %s lists no recipient %s", id, rcpt)
 }

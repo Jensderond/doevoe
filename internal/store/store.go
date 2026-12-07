@@ -55,7 +55,15 @@ CREATE TABLE IF NOT EXISTS emails (
   idempotency_key TEXT,
   is_system INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
-  sent_at TEXT NOT NULL DEFAULT ''
+  sent_at TEXT NOT NULL DEFAULT '',
+  -- provider_* track an email handed to a provider's API (see relayed.go):
+  -- the provider's id for it, what the provider last said happened to it,
+  -- and when to ask again. fallback=1 routes the email past the provider.
+  provider_message_id TEXT NOT NULL DEFAULT '',
+  provider_status TEXT NOT NULL DEFAULT '',
+  provider_check_at TEXT NOT NULL DEFAULT '',
+  fallback INTEGER NOT NULL DEFAULT 0,
+  relay_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_idem
   ON emails(api_key_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -173,6 +181,16 @@ func migrate(db *sql.DB) error {
 		`ALTER TABLE emails ADD COLUMN attachment_count INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE domains ADD COLUMN provider TEXT NOT NULL DEFAULT 'direct'`,
 		`ALTER TABLE domains ADD COLUMN provider_api_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE emails ADD COLUMN provider_message_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE emails ADD COLUMN provider_status TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE emails ADD COLUMN provider_check_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE emails ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE emails ADD COLUMN relay_seq INTEGER NOT NULL DEFAULT 0`,
+		// An index on a column added above can't live in the schema constant:
+		// that runs first, and on an older DB the column isn't there yet.
+		// Partial, because only the few emails still awaiting an outcome are
+		// ever looked up this way.
+		`CREATE INDEX IF NOT EXISTS idx_emails_provider_pending ON emails(provider_check_at) WHERE provider_status='pending'`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {

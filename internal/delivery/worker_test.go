@@ -279,3 +279,20 @@ func TestTickWithoutAttachmentsSkipsTheLoad(t *testing.T) {
 		t.Errorf("%d email(s) reached the sender with attachments they don't have", withAttachments)
 	}
 }
+
+// A send that reports a provider id was only accepted by the provider: the
+// worker records the id and opens the outcome for the status sync.
+func TestTickRecordsProviderAcceptance(t *testing.T) {
+	s, f, w, ids := workerFixture(t)
+	f.results["ok@dest.test"] = Result{Code: 202, ProviderID: "msg-9"}
+	if err := w.Tick(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := s.GetEmail(ids[0])
+	if e.Status != "sent" || e.ProviderMessageID != "msg-9" || e.ProviderStatus != store.ProviderPending {
+		t.Fatalf("email: %+v", e)
+	}
+	if !store.ParseTime(e.ProviderCheckAt).After(time.Now()) {
+		t.Fatalf("first check not scheduled: %q", e.ProviderCheckAt)
+	}
+}

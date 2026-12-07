@@ -584,6 +584,40 @@ func humanSize(n int64) string {
 	}
 }
 
+// providerNote says, for an email that was handed to email.eu, what email.eu
+// reported afterwards and what doevoe did about it. The status chip alone
+// can't: 'sent' there means accepted by the provider, and after a fallback
+// the chip describes the direct delivery, not the provider's.
+func providerNote(e *store.Email) string {
+	var note string
+	switch e.ProviderStatus {
+	case "":
+		return ""
+	case store.ProviderPending:
+		return "accepted, waiting for the delivery result"
+	case store.ProviderDelivered:
+		return "delivered to the recipient's server"
+	case store.ProviderComplained:
+		return "delivered; the recipient reported it as spam"
+	case store.ProviderUnknown:
+		return "accepted, but no delivery result was reported"
+	case store.ProviderSuppressed:
+		note = "not sent: the address is on email.eu's suppression list"
+	default:
+		note = e.ProviderStatus
+	}
+	if !e.Fallback {
+		return note
+	}
+	switch e.Status {
+	case "sent":
+		return note + " — delivered directly by doevoe instead"
+	case "failed":
+		return note + " — direct delivery by doevoe failed too"
+	}
+	return note + " — being delivered directly by doevoe instead"
+}
+
 func (a *Admin) showEmail(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	e, err := a.Store.GetEmail(id)
@@ -608,8 +642,8 @@ func (a *Admin) showEmail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	a.render(w, r, "email", map[string]any{"Email": e, "Attempts": attempts, "Domain": domain,
-		"Attachments": attachments,
-		"CanRetry":    retryable(e.Status), "CanCancel": cancelable(e.Status),
+		"Attachments": attachments, "ProviderNote": providerNote(e),
+		"CanRetry": retryable(e.Status), "CanCancel": cancelable(e.Status),
 		// The recipient input is pre-filled with the same "Name <addr>" form the
 		// outgoing To header uses, so an unchanged submit round-trips the display
 		// name instead of dropping it.
