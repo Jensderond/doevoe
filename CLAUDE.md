@@ -91,17 +91,21 @@ struct fields, not interfaces/DI framework):
     email it accepted — a 202 is not a delivery. State lives on the email row
     (`provider_message_id`, `provider_status`, `provider_check_at`; transitions in
     `store/relayed.go`, all guarded on `status='sent' AND provider_status='pending'` so each
-    happens once). When the provider couldn't deliver, `fallbackVerdict` decides between
-    requeueing with `fallback=1` (which makes `Route` send direct regardless of the domain's
-    provider, gated on `Domain.Verified()`) and marking failed + notifying. A lookup error is
-    never an outcome. A fallback email never returns to the provider or the sync, so a bounce
-    on both routes can't loop. An admin retry clears all of it and bumps `relay_seq`, which is
-    in the provider's Idempotency-Key — without that the provider would replay the bounced
-    message's acceptance and send nothing.
+    happens once). When the provider couldn't deliver, `retryVerdict` decides between
+    requeueing for another send through the domain's route (`store.RetryRelayed`, on
+    `relayRetrySchedule`: 2h → 8h → 24h after each report, counted in `relay_retries`) and
+    marking failed + notifying. A lookup error is never an outcome. Every retry — the
+    sync's or an admin's — bumps `relay_seq`, which is in the provider's Idempotency-Key;
+    without that the provider would replay the bounced message's acceptance and send
+    nothing. An admin retry also resets `relay_retries`, which is the only thing that
+    does, so the loop is bounded by the schedule's length. The `fallback` column is
+    history: an earlier version delivered such emails directly; nothing writes it now.
   - `relaybackfill.go`: `BackfillRelayed` runs once per database at startup (flag in
     `notify_state`) and hands emails the provider accepted before the sync existed to it,
     recovering the provider's message id from the attempt-log response `EmailEU.Send` wrote —
-    so that response text is parsed, not just displayed.
+    so that response text is parsed, not just displayed. Backfilled emails are marked
+    `store.NoRelayRetry`: the sync learns their outcome but never resends them — that is
+    the admin's Retry button.
   - `message.go` / `attachments.go`: builds and DKIM-signs the RFC 5322 message.
     The body is assembled as a MIME tree (`buildBody`) because attachments make
     the structure conditional: `text/*` alone, or `multipart/alternative`, wrapped
@@ -152,8 +156,7 @@ SQLite DB with fake domains/keys/emails for taking admin UI screenshots.
   reason a value is what it is.
 - The send gate is `Domain.CanSend()`, not `Domain.Verified()`: a relayed domain's SPF/DKIM
   belong to the provider, so doevoe's DNS check isn't required for it and it is gated on a
-  configured provider key instead. (It *can* pass — doevoe's records published next to the
-  provider's — and that is what enables the direct fallback.) `Verified()` still means "doevoe's own records are in
+  configured provider key instead. `Verified()` still means "doevoe's own records are in
   place" and is what the blacklist checks and the DMARC own-failure alert key on.
 - Fail-closed vs fail-open is deliberate per case: sending is fail-closed on unverified domains
   (403) and on indeterminate DNS checks (skip persisting, keep prior state); notifications are

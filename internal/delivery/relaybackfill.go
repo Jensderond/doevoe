@@ -24,9 +24,13 @@ var acceptedID = regexp.MustCompile(`^accepted by email\.eu, id (\S+)`)
 // RelaySync never asks about them and a bounce at the provider stayed
 // invisible. The id was only ever written to the attempt log, and that is
 // where it is recovered from. All this does is mark them 'pending' and due
-// now; the outcome, and everything that follows from one — the direct
-// fallback for a sender block, the failure notification for a real bounce —
-// is then RelaySync's ordinary work, at its ordinary batch rate.
+// now; finding the outcome is then RelaySync's ordinary work, at its ordinary
+// batch rate.
+//
+// What RelaySync does not do for these is retry them: TrackRelayed marks them
+// store.NoRelayRetry, so one the provider couldn't deliver is marked failed
+// (and reported) and waits for the admin's Retry button. An email that
+// bounced weeks ago is not resent on doevoe's own initiative.
 //
 // It is safe to run again (TrackRelayed only touches emails with no provider
 // state), but the scan reads every direct-sent email on a domain that has a
@@ -34,8 +38,23 @@ var acceptedID = regexp.MustCompile(`^accepted by email\.eu, id (\S+)`)
 // A failure part-way leaves the flag unset and the next start picks up the
 // rest.
 func BackfillRelayed(s *store.Store, now time.Time) (int, error) {
-	if done, err := s.GetState(relayBackfillDone); err != nil || done != "" {
+	done, err := s.GetState(relayBackfillDone)
+	if err != nil {
 		return 0, err
+	}
+	if done != "" {
+		// A version that did retry backfilled emails may have run the
+		// backfill already, leaving some still waiting for their outcome
+		// (the sync works through them in batches, and backs off when
+		// rate-limited). Anything accepted before that run and still open is
+		// such an email, or as old as one; take the automatic retry away
+		// from those too. Idempotent, so it simply runs on every start.
+		if n, err := s.StopRetriesBefore(done); err != nil {
+			return 0, err
+		} else if n > 0 {
+			slog.Info("relay backfill: automatic retry switched off for emails accepted before the backfill", "count", n)
+		}
+		return 0, nil
 	}
 	untracked, err := s.ListUntrackedRelayed()
 	if err != nil {

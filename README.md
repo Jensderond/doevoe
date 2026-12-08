@@ -250,21 +250,24 @@ from that domain, and save. Things to know:
   page and as `provider_status` in `GET /api/v1/emails/{id}`: `pending`,
   `delivered`, `bounced`, `failed`, `suppressed`, `complained`, or `unknown`
   when email.eu never reported an outcome.
-- **If email.eu can't deliver, doevoe delivers the email itself**, provided
-  doevoe's own DNS records for the domain are verified as well. That needs
-  doevoe's DKIM and DMARC records added next to email.eu's, and one SPF record
-  that authorises both (email.eu's `include:` plus doevoe's `ip4:`). The
-  domain page shows **direct fallback ready** once they check out. The
-  fallback is used when email.eu gave up (`failed`), refused to send to a
-  suppressed address, or bounced because the receiving server refused
-  email.eu as a *sender* (a 5.7.x policy rejection, e.g. its IP being on a
-  block list). A bounce about the address or mailbox (no such user, mailbox
-  full) is final: another sender would get the same answer.
-- **A fallback is one more delivery, not a loop.** The email goes through
-  doevoe's normal direct delivery and retry schedule once; it is never handed
-  back to email.eu. If the direct delivery bounces too, or there is no verified
-  fallback, the email is marked `failed` and reported in the failure digest
-  like any other permanent failure.
+- **If email.eu can't deliver, doevoe sends the email through email.eu
+  again**: 2 hours after the bounce, then 8 hours after the next one, then 24
+  hours after the one after that. This happens when email.eu gave up
+  (`failed`) or the receiving server refused email.eu as a *sender* (a 5.7.x
+  policy rejection, e.g. its IP being on a block list) — the kind of refusal
+  that lifts with time. A bounce about the address or mailbox (no such user,
+  mailbox full) is final, and so is an address on email.eu's suppression
+  list: sending again would get the same answer.
+- **Three retries, then it's a failure.** If the third retry is undelivered
+  too, the email is marked `failed` and reported in the failure digest like
+  any other permanent failure. **Retry** on the email's page sends it again,
+  through whatever the domain is set to at that moment, and gives it the
+  three automatic retries again.
+- **Emails from before this follow-up existed are checked once, never
+  resent.** On the first start after upgrading, doevoe asks email.eu what
+  became of the emails it accepted earlier. One that turns out to have
+  bounced is marked `failed`; whether to send it again is up to you (the
+  Retry button).
 - **A wrong, revoked or paused key (401/403) is retried, not failed.** The
   emails stay queued on the normal schedule below while you fix the key. A
   message email.eu rejects as invalid (422) fails immediately.
@@ -291,7 +294,7 @@ no further attempts are made.
 An email's status is one of `queued`, `sending`, `sent`, `failed`, or
 `canceled` (the API's `GET /api/v1/emails/{id}` reports the same values). For
 a domain that sends through email.eu the response also carries
-`provider_status` and `fallback`; see above.
+`provider_status`; see above.
 
 ### Browsing the email list
 

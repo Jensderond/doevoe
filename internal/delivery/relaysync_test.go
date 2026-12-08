@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"doevoe/internal/store"
-
-	"github.com/emersion/go-smtp"
 )
 
 const blockListReply = "550 5.7.1 Unfortunately, messages from [77.81.0.26] weren't sent. Please contact your Internet service provider since part of their network is on our block list (S3150)."
@@ -26,7 +24,7 @@ type syncFixture struct {
 }
 
 // newSyncFixture makes a domain relayed through email.eu, with doevoe's own
-// DNS records verified or not — the fallback gate.
+// DNS records verified or not (which must make no difference to the sync).
 func newSyncFixture(t *testing.T, verified bool) *syncFixture {
 	t.Helper()
 	s, err := store.Open(filepath.Join(t.TempDir(), "db"))
@@ -92,7 +90,7 @@ func TestRelaySyncRecordsDelivery(t *testing.T) {
 		t.Fatalf("asked: %v", f.asked)
 	}
 	e, _ := f.s.GetEmail(id)
-	if e.Status != "sent" || e.ProviderStatus != store.ProviderDelivered || e.Fallback {
+	if e.Status != "sent" || e.ProviderStatus != store.ProviderDelivered || e.RelayRetries != 0 {
 		t.Fatalf("email: %+v", e)
 	}
 	f.tick(t)
@@ -142,107 +140,144 @@ func TestRelaySyncGivesUpWithoutFailing(t *testing.T) {
 	}
 }
 
-// The case this exists for: the receiving server refuses email.eu's IP.
-// doevoe sends it itself, and whatever that ends in is final.
-func TestRelaySyncFallsBackWhenSenderIsBlocked(t *testing.T) {
+// relayWorker is a worker whose provider accepts everything, handing out
+// message ids msg-2, msg-3, … and recording which route each send took.
+func (f *syncFixture) relayWorker(routes *[]string) *Worker {
+	n := 1
+	relay := func(context.Context, *store.Email, *store.Domain) Result {
+		*routes = append(*routes, "relay")
+		n++
+		return Result{Code: 202, ProviderID: "msg-" + string(rune('0'+n))}
+	}
+	direct := func(context.Context, *store.Email, *store.Domain) Result {
+		*routes = append(*routes, "direct")
+		return Result{Code: 250}
+	}
+	return &Worker{Store: f.s, Send: Route(direct, relay), OnPermanentFailure: f.sync.OnPermanentFailure}
+}
+
+// The case this exists for: the receiving server refuses email.eu's IP. The
+// email goes through email.eu again 2h, 8h and 24h after each bounce, and is
+// failed when the third retry bounces too. Verified DNS changes nothing:
+// it never goes direct.
+func TestRelaySyncRetriesThroughProviderOnSchedule(t *testing.T) {
 	f := newSyncFixture(t, true)
 	id := f.accepted(t, 2*time.Minute)
 	f.answer = RelayStatus{Status: "bounced", Reply: blockListReply}
-	f.tick(t)
-
-	e, _ := f.s.GetEmail(id)
-	if e.Status != "queued" || !e.Fallback || e.ProviderStatus != store.ProviderBounced || e.SentAt != "" {
-		t.Fatalf("after bounce: %+v", e)
-	}
-	if !strings.Contains(e.LastError, "block list") || len(f.notified) != 0 {
-		t.Fatalf("last_error %q notified %v", e.LastError, f.notified)
-	}
-	attempts, _ := f.s.ListAttempts(id)
-	if len(attempts) != 1 || attempts[0].SMTPCode != 550 || attempts[0].MXHost != "email.eu" {
-		t.Fatalf("attempt log: %+v", attempts)
-	}
-
-	// The worker now takes it — and Route must send it direct, never relay.
 	var routes []string
-	mk := func(name string, res Result) SendFunc {
-		return func(context.Context, *store.Email, *store.Domain) Result { routes = append(routes, name); return res }
+	var deferred []int64
+	f.sync.OnDeferred = func(id int64) { deferred = append(deferred, id) }
+	w := f.relayWorker(&routes)
+	now := time.Now()
+	keys := map[string]bool{}
+
+	for i, wait := range []time.Duration{2 * time.Hour, 8 * time.Hour, 24 * time.Hour} {
+		if err := f.sync.Tick(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+		e, _ := f.s.GetEmail(id)
+		if e.Status != "queued" || e.ProviderStatus != store.ProviderBounced || e.SentAt != "" ||
+			e.RelayRetries != i+1 || e.ProviderMessageID != "" {
+			t.Fatalf("retry %d: after bounce: %+v", i+1, e)
+		}
+		if got := store.ParseTime(e.NextAttemptAt).Sub(now.Truncate(time.Second)); got != wait {
+			t.Fatalf("retry %d: scheduled in %v, want %v", i+1, got, wait)
+		}
+		if !strings.Contains(e.LastError, "block list") || len(f.notified) != 0 || len(deferred) != i+1 {
+			t.Fatalf("retry %d: last_error %q notified %v deferred %v", i+1, e.LastError, f.notified, deferred)
+		}
+		// Each retry has to be a new message at the provider.
+		if k := idempotencyKey(e, []byte("body")); keys[k] {
+			t.Fatalf("retry %d reuses idempotency key %s", i+1, k)
+		} else {
+			keys[k] = true
+		}
+
+		// Not before its time…
+		w.Tick(context.Background(), now.Add(wait-time.Minute))
+		if len(routes) != i {
+			t.Fatalf("retry %d sent early: %v", i+1, routes)
+		}
+		// …then through the provider again, and back under the sync.
+		now = now.Add(wait)
+		w.Tick(context.Background(), now)
+		if len(routes) != i+1 || routes[i] != "relay" {
+			t.Fatalf("retry %d: routes %v", i+1, routes)
+		}
+		e, _ = f.s.GetEmail(id)
+		if e.Status != "sent" || e.ProviderStatus != store.ProviderPending || e.ProviderMessageID == "" {
+			t.Fatalf("retry %d: after resend: %+v", i+1, e)
+		}
+		now = now.Add(2 * time.Minute)
 	}
-	perm := Result{Code: 550, Err: &smtp.SMTPError{Code: 550, Message: "no such user"}}
-	w := &Worker{Store: f.s, Send: Route(mk("direct", perm), mk("relay", Result{Code: 202, ProviderID: "msg-2"})),
-		OnPermanentFailure: f.sync.OnPermanentFailure}
-	if err := w.Tick(context.Background(), time.Now()); err != nil {
+
+	// The third retry bounces as well: failed, reported, and left alone.
+	if err := f.sync.Tick(context.Background(), now); err != nil {
 		t.Fatal(err)
 	}
-	if len(routes) != 1 || routes[0] != "direct" {
-		t.Fatalf("routes: %v", routes)
-	}
-	e, _ = f.s.GetEmail(id)
-	if e.Status != "failed" || len(f.notified) != 1 || f.notified[0] != id {
-		t.Fatalf("after direct bounce: %+v notified %v", e, f.notified)
-	}
-
-	// Bounced on both routes: nothing asks or sends again.
-	asked := len(f.asked)
-	f.tick(t)
-	w.Tick(context.Background(), time.Now().Add(48*time.Hour))
-	if len(f.asked) != asked || len(routes) != 1 {
-		t.Fatalf("tried again after the fallback bounced: asked %v routes %v", f.asked, routes)
-	}
-}
-
-func TestRelaySyncFallbackDelivers(t *testing.T) {
-	f := newSyncFixture(t, true)
-	id := f.accepted(t, 2*time.Minute)
-	f.answer = RelayStatus{Status: "bounced", Reply: blockListReply}
-	f.tick(t)
-	direct := func(context.Context, *store.Email, *store.Domain) Result {
-		return Result{Code: 250, Response: "accepted"}
-	}
-	relay := func(context.Context, *store.Email, *store.Domain) Result {
-		t.Error("fallback email went to the provider again")
-		return Result{}
-	}
-	w := &Worker{Store: f.s, Send: Route(direct, relay)}
-	w.Tick(context.Background(), time.Now())
 	e, _ := f.s.GetEmail(id)
-	if e.Status != "sent" || !e.Fallback || e.ProviderStatus != store.ProviderBounced || e.SentAt == "" {
-		t.Fatalf("email: %+v", e)
+	if e.Status != "failed" || len(f.notified) != 1 || f.notified[0] != id {
+		t.Fatalf("after last bounce: %+v notified %v", e, f.notified)
+	}
+	if !strings.Contains(e.LastError, "after 3 retries") {
+		t.Fatalf("last_error: %q", e.LastError)
 	}
 	asked := len(f.asked)
-	f.tick(t)
-	if len(f.asked) != asked {
-		t.Fatal("a directly delivered fallback was asked about at the provider")
+	f.sync.Tick(context.Background(), now.Add(time.Hour))
+	w.Tick(context.Background(), now.Add(72*time.Hour))
+	if len(f.asked) != asked || len(routes) != 3 {
+		t.Fatalf("tried again after the retries ran out: asked %v routes %v", f.asked, routes)
+	}
+	attempts, _ := f.s.ListAttempts(id)
+	if len(attempts) == 0 || attempts[0].MXHost == "" {
+		t.Fatalf("attempt log: %+v", attempts)
 	}
 }
 
-// Without doevoe's own DNS records a direct send would fail SPF and DKIM, so
-// there is no fallback: failed, and the admin hears about it.
-func TestRelaySyncNoFallbackWithoutVerifiedDNS(t *testing.T) {
+func TestRelaySyncRetryThatDeliversIsDone(t *testing.T) {
 	f := newSyncFixture(t, false)
 	id := f.accepted(t, 2*time.Minute)
 	f.answer = RelayStatus{Status: "bounced", Reply: blockListReply}
-	f.tick(t)
+	now := time.Now()
+	f.sync.Tick(context.Background(), now)
+	var routes []string
+	now = now.Add(2 * time.Hour)
+	f.relayWorker(&routes).Tick(context.Background(), now)
+	f.answer = RelayStatus{Status: "delivered"}
+	f.sync.Tick(context.Background(), now.Add(2*time.Minute))
 	e, _ := f.s.GetEmail(id)
-	if e.Status != "failed" || e.Fallback || e.ProviderStatus != store.ProviderBounced {
-		t.Fatalf("email: %+v", e)
+	if e.Status != "sent" || e.ProviderStatus != store.ProviderDelivered || e.SentAt == "" || len(f.notified) != 0 {
+		t.Fatalf("email: %+v notified %v", e, f.notified)
 	}
-	if !strings.Contains(e.LastError, "aren't verified") || len(f.notified) != 1 {
-		t.Fatalf("last_error %q notified %v", e.LastError, f.notified)
-	}
-	f.tick(t)
-	if len(f.notified) != 1 {
-		t.Fatalf("notified twice: %v", f.notified)
+	if len(routes) != 1 || routes[0] != "relay" {
+		t.Fatalf("routes: %v", routes)
 	}
 }
 
-// A bounce about the address is the same whoever sends: final, no fallback.
+// A retry follows the domain: switched to direct in the meantime, it goes
+// direct.
+func TestRelaySyncRetryFollowsTheDomainsRoute(t *testing.T) {
+	f := newSyncFixture(t, true)
+	f.accepted(t, 2*time.Minute)
+	f.answer = RelayStatus{Status: "bounced", Reply: blockListReply}
+	now := time.Now()
+	f.sync.Tick(context.Background(), now)
+	f.s.SetDomainProvider(f.domain.ID, store.ProviderDirect, "eu_secret")
+	var routes []string
+	f.relayWorker(&routes).Tick(context.Background(), now.Add(2*time.Hour))
+	if len(routes) != 1 || routes[0] != "direct" {
+		t.Fatalf("routes: %v", routes)
+	}
+}
+
+// A bounce about the address is the same every time: final, no retry.
 func TestRelaySyncRealBounceIsFinal(t *testing.T) {
 	f := newSyncFixture(t, true)
 	id := f.accepted(t, 2*time.Minute)
 	f.answer = RelayStatus{Status: "bounced", Reply: "550 5.1.1 The email account that you tried to reach does not exist."}
 	f.tick(t)
 	e, _ := f.s.GetEmail(id)
-	if e.Status != "failed" || e.Fallback || len(f.notified) != 1 {
+	if e.Status != "failed" || e.RelayRetries != 0 || len(f.notified) != 1 {
 		t.Fatalf("email: %+v notified %v", e, f.notified)
 	}
 	if !strings.Contains(e.LastError, "does not exist") || !strings.Contains(e.LastError, "not retried") {
@@ -250,7 +285,7 @@ func TestRelaySyncRealBounceIsFinal(t *testing.T) {
 	}
 }
 
-func TestFallbackVerdict(t *testing.T) {
+func TestRetryVerdict(t *testing.T) {
 	cases := []struct {
 		status, reply string
 		want          bool
@@ -261,30 +296,31 @@ func TestFallbackVerdict(t *testing.T) {
 		{"bounced", "552 5.2.2 mailbox full", false},
 		{"bounced", "", false},
 		{"failed", "connection timed out", true},
-		{"suppressed", "hard bounce on 2026-12-01", true},
+		{"suppressed", "hard bounce on 2026-12-01", false},
 		{"suppressed", "recipient complained", false},
 		{"canceled", "", false},
 	}
 	for _, c := range cases {
-		if got, _ := fallbackVerdict(RelayStatus{Status: c.status, Reply: c.reply}); got != c.want {
+		if got, _ := retryVerdict(RelayStatus{Status: c.status, Reply: c.reply}); got != c.want {
 			t.Errorf("%s %q: got %v, want %v", c.status, c.reply, got, c.want)
 		}
 	}
 }
 
-// An admin retry of an email the provider failed on starts over: the domain's
-// own route again, and a new idempotency key so the provider really sends.
+// An admin retry of an email the provider failed on starts over: a new
+// idempotency key so the provider really sends, and its automatic retries
+// back.
 func TestAdminRetryAfterProviderFailureIsAFreshSend(t *testing.T) {
 	f := newSyncFixture(t, false)
 	id := f.accepted(t, 2*time.Minute)
 	before, _ := f.s.GetEmail(id)
-	f.answer = RelayStatus{Status: "bounced", Reply: blockListReply}
+	f.answer = RelayStatus{Status: "bounced", Reply: "550 5.1.1 user unknown"}
 	f.tick(t)
 	if err := f.s.RequeueEmail(id, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	e, _ := f.s.GetEmail(id)
-	if e.Status != "queued" || e.Fallback || e.ProviderStatus != "" || e.ProviderMessageID != "" || e.RelaySeq != 1 {
+	if e.Status != "queued" || e.RelayRetries != 0 || e.ProviderStatus != "" || e.ProviderMessageID != "" || e.RelaySeq != 1 {
 		t.Fatalf("email: %+v", e)
 	}
 	body := []byte("same body")

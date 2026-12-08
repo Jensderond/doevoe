@@ -34,27 +34,31 @@ type Email struct {
 	// that was handed to a provider's API: the provider's own id for it, the
 	// outcome it last reported (one of the ProviderStatus* constants, empty
 	// for an email that never went to a provider) and when to ask next.
-	// Fallback routes the email past the provider, straight to the
-	// recipient's MX, after the provider reported it couldn't deliver it.
-	// RelaySeq counts admin retries; it goes into the provider's
+	// RelaySeq counts the times the email was sent again after a provider
+	// took it (admin retries and automatic ones); it goes into the provider's
 	// Idempotency-Key so a retry is a new send there, not a replay of the one
-	// that just failed. See relayed.go for the transitions.
+	// that just failed. RelayRetries counts the automatic retries since the
+	// last admin retry, or is NoRelayRetry. See relayed.go for the
+	// transitions.
+	// Fallback is history only: an earlier version delivered such an email
+	// directly, past the provider. Nothing sets it any more; it is read so
+	// the detail page can still say how those emails were delivered.
 	ProviderMessageID, ProviderStatus, ProviderCheckAt string
 	Fallback                                           bool
-	RelaySeq                                           int
+	RelaySeq, RelayRetries                             int
 }
 
 const emailCols = `id, COALESCE(api_key_id,0), domain_id, from_addr, to_addr, from_name, to_name, original_to, reply_to, subject,
  body_html, body_text, headers_json, attachment_count, status, attempts, next_attempt_at, last_error,
  COALESCE(idempotency_key,''), is_system, created_at, sent_at,
- provider_message_id, provider_status, provider_check_at, fallback, relay_seq`
+ provider_message_id, provider_status, provider_check_at, fallback, relay_seq, relay_retries`
 
 func scanEmail(row interface{ Scan(...any) error }) (*Email, error) {
 	e := &Email{}
 	err := row.Scan(&e.ID, &e.APIKeyID, &e.DomainID, &e.From, &e.To, &e.FromName, &e.ToName, &e.OriginalTo, &e.ReplyTo, &e.Subject,
 		&e.BodyHTML, &e.BodyText, &e.HeadersJSON, &e.AttachmentCount, &e.Status, &e.Attempts, &e.NextAttemptAt, &e.LastError,
 		&e.IdempotencyKey, &e.IsSystem, &e.CreatedAt, &e.SentAt,
-		&e.ProviderMessageID, &e.ProviderStatus, &e.ProviderCheckAt, &e.Fallback, &e.RelaySeq)
+		&e.ProviderMessageID, &e.ProviderStatus, &e.ProviderCheckAt, &e.Fallback, &e.RelaySeq, &e.RelayRetries)
 	return e, err
 }
 
@@ -228,8 +232,12 @@ const requeueGuard = ` AND status IN ('queued','failed','canceled')`
 // was, so relay_seq only moves for an email a provider actually took. One
 // that is merely waiting out a backoff keeps its key — it may be the retry of
 // an attempt whose answer was lost, which the unchanged key is there to catch.
+//
+// relay_retries back at 0 gives the email its automatic retries again — also
+// one that never had any (NoRelayRetry): by retrying it the admin has made it
+// a current email.
 const requeueReset = `, fallback=0, provider_message_id='', provider_status='', provider_check_at='',
-	relay_seq=relay_seq+(provider_message_id<>'')`
+	relay_seq=relay_seq+(provider_message_id<>''), relay_retries=0`
 
 // RequeueEmail puts an email back on the queue, optionally re-addressing it to
 // newTo (with newToName as the display name; both are ignored when newTo is
@@ -243,8 +251,7 @@ const requeueReset = `, fallback=0, provider_message_id='', provider_status='', 
 // the address actually changes (a display-name-only edit isn't a re-addressing).
 //
 // For the same reason the provider state is wiped (requeueReset): the retry
-// goes out the domain's configured route again, not the fallback one, and
-// relay_seq is bumped so a provider sees a new message rather than replaying
+// goes out whatever route the domain is set to now, and relay_seq is bumped so a provider sees a new message rather than replaying
 // the acceptance of the one it already failed to deliver.
 func (s *Store) RequeueEmail(id int64, newTo, newToName string) error {
 	var res sql.Result

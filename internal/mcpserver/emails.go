@@ -50,7 +50,6 @@ type emailStatusOutput struct {
 	SentAt    string `json:"sent_at,omitempty"`
 	// ProviderStatus is set only for an email handed to a provider's API.
 	ProviderStatus string `json:"provider_status,omitempty" jsonschema:"for an email sent through a provider (email.eu): what the provider reported after accepting it - pending, delivered, bounced, failed, suppressed, complained or unknown"`
-	Fallback       bool   `json:"fallback,omitempty" jsonschema:"true when the provider could not deliver and doevoe delivered (or is delivering) the email directly instead"`
 }
 
 func (s *Server) addEmailTools(srv *mcp.Server) {
@@ -115,6 +114,6 @@ func (s *Server) getEmailStatus(ctx context.Context, req *mcp.CallToolRequest, i
 	return nil, emailStatusOutput{
 		ID: e.ID, Status: e.Status, Attempts: e.Attempts,
 		LastError: e.LastError, CreatedAt: e.CreatedAt, SentAt: e.SentAt,
-		ProviderStatus: e.ProviderStatus, Fallback: e.Fallback,
+		ProviderStatus: e.ProviderStatus,
 	}, nil
 }

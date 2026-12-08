@@ -40,7 +40,11 @@ func TestAcceptedIDReadsWhatSendLogs(t *testing.T) {
 	}
 }
 
-func TestBackfillRetriesAnOldSenderBlock(t *testing.T) {
+// An old email turns out to have bounced on a sender block — the one case a
+// current email is retried for. A backfilled one is only marked failed; the
+// admin's Retry then sends it through the domain's provider, as a new
+// message, with the automatic retries a current email gets.
+func TestBackfillFindsOldBounceButLeavesRetryToAdmin(t *testing.T) {
 	f := newSyncFixture(t, true)
 	// Three weeks old: well past providerGiveUp, and still followed up.
 	id := f.sentBeforeSync(t, "accepted by email.eu, id msg-old", 21*24*time.Hour)
@@ -66,8 +70,49 @@ func TestBackfillRetriesAnOldSenderBlock(t *testing.T) {
 		t.Fatalf("asked: %v", f.asked)
 	}
 	e, _ := f.s.GetEmail(id)
-	if e.Status != "queued" || !e.Fallback || e.ProviderStatus != store.ProviderBounced {
-		t.Fatalf("email: %+v", e)
+	if e.Status != "failed" || e.ProviderStatus != store.ProviderBounced || len(f.notified) != 1 {
+		t.Fatalf("email: %+v notified %v", e, f.notified)
+	}
+	var routes []string
+	w := f.relayWorker(&routes)
+	w.Tick(context.Background(), time.Now().Add(72*time.Hour))
+	if len(routes) != 0 {
+		t.Fatalf("a backfilled email was resent without being asked: %v", routes)
+	}
+
+	if err := f.s.RequeueEmail(id, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	w.Tick(context.Background(), time.Now())
+	if len(routes) != 1 || routes[0] != "relay" {
+		t.Fatalf("admin retry routes: %v", routes)
+	}
+	e, _ = f.s.GetEmail(id)
+	if e.Status != "sent" || e.ProviderStatus != store.ProviderPending || e.RelayRetries != 0 || e.RelaySeq != 1 {
+		t.Fatalf("after admin retry: %+v", e)
+	}
+}
+
+// A database whose backfill already ran under the version that retried
+// automatically: what is still waiting for its outcome loses that retry on
+// the next start; an email accepted after the backfill keeps it.
+func TestBackfillRerunStopsRetriesOfEarlierBackfill(t *testing.T) {
+	f := newSyncFixture(t, true)
+	old := f.accepted(t, 3*time.Hour)
+	if err := f.s.SetState(relayBackfillDone, store.FmtTime(time.Now().Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	recent := f.accepted(t, 2*time.Minute)
+	if n, err := BackfillRelayed(f.s, time.Now()); err != nil || n != 0 {
+		t.Fatalf("backfill: n=%d err=%v", n, err)
+	}
+	f.answer = RelayStatus{Status: "bounced", Reply: blockListReply}
+	f.tick(t)
+	if e, _ := f.s.GetEmail(old); e.Status != "failed" {
+		t.Fatalf("old email: %+v", e)
+	}
+	if e, _ := f.s.GetEmail(recent); e.Status != "queued" || e.RelayRetries != 1 {
+		t.Fatalf("recent email: %+v", e)
 	}
 }
 

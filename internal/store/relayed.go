@@ -20,7 +20,7 @@ const (
 // admin can't have touched it (a 'sent' email is neither retryable nor
 // cancelable), but a second sync pass could have. Guarding on the state that
 // was read makes each transition happen at most once, which is what keeps a
-// bounce from queueing two fallback sends or two notifications.
+// bounce from queueing two retries or two notifications.
 const relayedGuard = ` WHERE id=? AND status='sent' AND provider_status='pending'`
 
 // MarkRelayed is MarkSent for an email a provider accepted: it also records
@@ -28,7 +28,7 @@ const relayedGuard = ` WHERE id=? AND status='sent' AND provider_status='pending
 // 'sent' means here what it always meant on this path — accepted by the
 // provider — and provider_status carries what happened after.
 func (s *Store) MarkRelayed(id int64, at, providerID, checkAt string) error {
-	_, err := s.db.Exec(`UPDATE emails SET status='sent', attempts=attempts+1, sent_at=?, last_error='',
+	_, err := s.db.Exec(`UPDATE emails SET status='sent', attempts=attempts+1, sent_at=?, last_error='', fallback=0,
 		provider_message_id=?, provider_status='pending', provider_check_at=? WHERE id=?`, at, providerID, checkAt, id)
 	return err
 }
@@ -76,14 +76,21 @@ func (s *Store) FailRelayed(id int64, providerStatus, errMsg string) (bool, erro
 		providerStatus, errMsg, id))
 }
 
-// FallbackRelayed puts an email the provider could not deliver back on the
-// queue with fallback set, so the worker's next claim delivers it directly.
-// provider_status keeps the provider's verdict, which also takes the email
-// out of the sync's reach for good: whatever the direct attempt ends in, it
-// is never handed to the provider or asked about again.
-func (s *Store) FallbackRelayed(id int64, providerStatus, errMsg, now string) (bool, error) {
-	return changed(s.db.Exec(`UPDATE emails SET status='queued', fallback=1, provider_status=?, last_error=?, sent_at='',
-		next_attempt_at=?`+relayedGuard, providerStatus, errMsg, now, id))
+// NoRelayRetry in relay_retries means the email gets no automatic retry when
+// the provider reports it undelivered. See TrackRelayed for who gets it.
+const NoRelayRetry = -1
+
+// RetryRelayed puts an email the provider could not deliver back on the queue
+// for the worker to send again at nextAt, by whatever route its domain is set
+// to then. The provider's id is dropped and relay_seq bumped, so the provider
+// treats the resend as a new message instead of replaying its acceptance of
+// the one it just failed to deliver. provider_status keeps the verdict until
+// the next acceptance resets it to 'pending' (MarkRelayed), which also takes
+// the email out of the sync's reach while it waits.
+func (s *Store) RetryRelayed(id int64, providerStatus, errMsg, nextAt string) (bool, error) {
+	return changed(s.db.Exec(`UPDATE emails SET status='queued', provider_status=?, last_error=?, sent_at='',
+		next_attempt_at=?, provider_message_id='', provider_check_at='', fallback=0,
+		relay_seq=relay_seq+1, relay_retries=relay_retries+1`+relayedGuard, providerStatus, errMsg, nextAt, id))
 }
 
 func changed(res interface{ RowsAffected() (int64, error) }, err error) (bool, error) {
@@ -113,7 +120,7 @@ func (s *Store) ListUntrackedRelayed() ([]UntrackedRelayed, error) {
 	rows, err := s.db.Query(`SELECT e.id, a.response FROM emails e
 		JOIN domains d ON d.id=e.domain_id AND d.provider_api_key<>''
 		JOIN delivery_attempts a ON a.id=(SELECT MAX(id) FROM delivery_attempts WHERE email_id=e.id)
-		WHERE e.status='sent' AND e.provider_status='' AND e.fallback=0
+		WHERE e.status='sent' AND e.provider_status=''
 		ORDER BY e.id`)
 	if err != nil {
 		return nil, err
@@ -134,7 +141,22 @@ func (s *Store) ListUntrackedRelayed() ([]UntrackedRelayed, error) {
 // MarkRelayed would have recorded had the sync existed when the provider
 // accepted it. Guarded on the email having no provider state, so it can never
 // reopen an outcome the sync already closed.
+//
+// The email is marked NoRelayRetry: it can be weeks old, and whether to send
+// such an email again is the admin's call (the Retry button), not something
+// to do behind their back the moment an old bounce comes to light.
 func (s *Store) TrackRelayed(id int64, providerID, checkAt string) (bool, error) {
-	return changed(s.db.Exec(`UPDATE emails SET provider_message_id=?, provider_status='pending', provider_check_at=?
-		WHERE id=? AND status='sent' AND provider_status=''`, providerID, checkAt, id))
+	return changed(s.db.Exec(`UPDATE emails SET provider_message_id=?, provider_status='pending', provider_check_at=?, relay_retries=?
+		WHERE id=? AND status='sent' AND provider_status=''`, providerID, checkAt, NoRelayRetry, id))
+}
+
+// StopRetriesBefore marks NoRelayRetry on every email the provider accepted
+// before cutoff whose outcome is still open. Reports how many it changed.
+func (s *Store) StopRetriesBefore(cutoff string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE emails SET relay_retries=?
+		WHERE status='sent' AND provider_status='pending' AND relay_retries=0 AND sent_at<>'' AND sent_at<?`, NoRelayRetry, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

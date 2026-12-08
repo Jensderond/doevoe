@@ -71,10 +71,11 @@ func main() {
 		OnSent: hooks.EmailSent, OnDeferred: hooks.EmailDeferred,
 		OnPermanentFailure: permanentFailure}
 	// The provider accepting an email isn't it being delivered: relaySync
-	// reads the outcome back, and requeues for direct delivery (or reports
-	// the failure) when the provider couldn't deliver. A failure it reports
-	// fires the same email.failed webhook as one from the worker.
-	relaySync := &delivery.RelaySync{Store: s, Status: emailEU.Status, OnPermanentFailure: permanentFailure}
+	// reads the outcome back, and requeues the email for a later retry (or
+	// reports the failure) when the provider couldn't deliver. Both fire the
+	// same webhooks as the worker's own retry and failure.
+	relaySync := &delivery.RelaySync{Store: s, Status: emailEU.Status,
+		OnDeferred: hooks.EmailDeferred, OnPermanentFailure: permanentFailure}
 	keyCreated := func(name, domainName string) {
 		notifier.KeyCreated(name, domainName)
 		hooks.KeyCreated(name, domainName)
@@ -85,7 +86,8 @@ func main() {
 	}
 
 	// Emails email.eu accepted before relaySync existed carry no provider
-	// state; this hands them to it, once. A failure only postpones it to the
+	// state; this hands them to it, once, to learn their outcome — never to
+	// resend them. A failure only postpones it to the
 	// next start, so it never keeps the server from coming up.
 	if _, err := delivery.BackfillRelayed(s, time.Now()); err != nil {
 		slog.Error("relay backfill", "err", err)

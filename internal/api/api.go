@@ -153,7 +153,6 @@ func (s *Server) getEmail(w http.ResponseWriter, r *http.Request) {
 	// provider accepted it, and this is what the provider reported since.
 	if e.ProviderStatus != "" {
 		out["provider_status"] = e.ProviderStatus
-		out["fallback"] = e.Fallback
 	}
 	writeJSON(w, 200, out)
 }

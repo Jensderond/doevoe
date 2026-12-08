@@ -21,15 +21,11 @@ import (
 // Route returns a SendFunc that picks the last hop per domain: relay for a
 // domain set to an external provider (store.Domain.Relayed), direct
 // otherwise. The worker neither knows nor cares which ran — both report a
-// Result, and Classify understands both kinds of error.
-//
-// The one exception is an email marked Fallback: the provider already took
-// it and reported it couldn't deliver it (relaysync.go), so it goes direct
-// whatever the domain says. That flag is also what guarantees it is never
-// handed to the provider a second time.
+// Result, and Classify understands both kinds of error. The domain is read
+// per attempt, so a retry follows the route the domain is set to by then.
 func Route(direct, relay SendFunc) SendFunc {
 	return func(ctx context.Context, e *store.Email, d *store.Domain) Result {
-		if d.Relayed() && !e.Fallback {
+		if d.Relayed() {
 			return relay(ctx, e, d)
 		}
 		return direct(ctx, e, d)
@@ -284,8 +280,8 @@ func (p *EmailEU) Send(ctx context.Context, e *store.Email, d *store.Domain) Res
 }
 
 // idempotencyKey: see the comment where Send sets it. RelaySeq is the part
-// that makes an admin retry of an email the provider already took a new
-// message: without it the provider would answer "repeated" with the old id —
+// that makes a retry (the admin's, or the sync's automatic one) of an email
+// the provider already took a new message: without it the provider would answer "repeated" with the old id —
 // the one that bounced — and send nothing. It is left out at zero so emails
 // queued before the field existed keep the key their earlier attempts used.
 func idempotencyKey(e *store.Email, body []byte) string {

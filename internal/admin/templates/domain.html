@@ -3,7 +3,6 @@
 <div class="page-head">
   <h1>{{.Domain.Name}}</h1>
   {{if .Domain.Relayed}}<span class="chip sent">via email.eu</span>
-  {{if .Domain.Verified}}<span class="chip sent">direct fallback ready</span>{{else}}<span class="chip canceled">no direct fallback</span>{{end}}
   {{else if .Domain.Verified}}<span class="chip sent">verified</span>
   {{else}}<span class="chip failed">setup needed</span>{{end}}
 </div>

@@ -600,8 +600,8 @@ func humanSize(n int64) string {
 
 // providerNote says, for an email that was handed to email.eu, what email.eu
 // reported afterwards and what doevoe did about it. The status chip alone
-// can't: 'sent' there means accepted by the provider, and after a fallback
-// the chip describes the direct delivery, not the provider's.
+// can't: 'sent' there means accepted by the provider, and 'queued' doesn't
+// say that the email is waiting for a retry after the provider's bounce.
 func providerNote(e *store.Email) string {
 	var note string
 	switch e.ProviderStatus {
@@ -620,16 +620,18 @@ func providerNote(e *store.Email) string {
 	default:
 		note = e.ProviderStatus
 	}
-	if !e.Fallback {
-		return note
+	if e.Status == "queued" && e.RelayRetries > 0 {
+		return fmt.Sprintf("%s — retry %d of %d scheduled", note, e.RelayRetries, delivery.RelayRetries())
 	}
-	switch e.Status {
-	case "sent":
+	// Emails from before the automatic retry: an earlier version delivered
+	// these itself when the provider couldn't.
+	if e.Fallback && e.Status == "sent" {
 		return note + " — delivered directly by doevoe instead"
-	case "failed":
+	}
+	if e.Fallback && e.Status == "failed" {
 		return note + " — direct delivery by doevoe failed too"
 	}
-	return note + " — being delivered directly by doevoe instead"
+	return note
 }
 
 func (a *Admin) showEmail(w http.ResponseWriter, r *http.Request) {
