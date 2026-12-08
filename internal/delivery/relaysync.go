@@ -99,6 +99,12 @@ func (s *RelaySync) Tick(ctx context.Context, now time.Time) error {
 	// A domain whose key was just refused or rate-limited isn't asked again
 	// this tick: every further request would get the same answer.
 	skip := map[int64]bool{}
+	// Rate-limited is the one of those that says nothing about whether the
+	// provider still has an answer, so it never counts towards giving up.
+	// That matters for a burst of old emails (BackfillRelayed): past
+	// providerGiveUp from the start, they would otherwise be written off as
+	// 'unknown' by the first 429, without ever having been asked about.
+	rateLimited := map[int64]bool{}
 	for _, e := range due {
 		if ctx.Err() != nil {
 			return nil
@@ -117,17 +123,26 @@ func (s *RelaySync) Tick(ctx context.Context, now time.Time) error {
 		}
 		// The key is kept when a domain is switched back to direct, so mail
 		// handed over before the switch is still followed to its outcome.
+		if rateLimited[e.DomainID] {
+			s.checkLater(e, now, age)
+			continue
+		}
 		if d == nil || d.ProviderAPIKey == "" || skip[e.DomainID] {
 			s.stillOpen(e, now, age)
 			continue
 		}
 		st, err := s.Status(ctx, d.ProviderAPIKey, e.ProviderMessageID, e.To)
 		if err != nil {
+			slog.Warn("relay sync: status lookup failed", "email", e.ID, "err", err)
 			var re *RelayError
-			if errors.As(err, &re) && (re.Status == http.StatusTooManyRequests || re.Status == http.StatusUnauthorized || re.Status == http.StatusForbidden) {
+			if errors.As(err, &re) && re.Status == http.StatusTooManyRequests {
+				rateLimited[e.DomainID] = true
+				s.checkLater(e, now, age)
+				continue
+			}
+			if errors.As(err, &re) && (re.Status == http.StatusUnauthorized || re.Status == http.StatusForbidden) {
 				skip[e.DomainID] = true
 			}
-			slog.Warn("relay sync: status lookup failed", "email", e.ID, "err", err)
 			s.stillOpen(e, now, age)
 			continue
 		}
@@ -162,6 +177,10 @@ func (s *RelaySync) stillOpen(e *store.Email, now time.Time, age time.Duration) 
 		s.outcome(e, store.ProviderUnknown)
 		return
 	}
+	s.checkLater(e, now, age)
+}
+
+func (s *RelaySync) checkLater(e *store.Email, now time.Time, age time.Duration) {
 	if err := s.Store.DeferProviderCheck(e.ID, store.FmtTime(now.Add(providerCheckInterval(age)))); err != nil {
 		slog.Error("relay sync: defer check", "email", e.ID, "err", err)
 	}

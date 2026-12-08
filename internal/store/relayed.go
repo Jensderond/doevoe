@@ -93,3 +93,48 @@ func changed(res interface{ RowsAffected() (int64, error) }, err error) (bool, e
 	n, err := res.RowsAffected()
 	return n > 0, err
 }
+
+// UntrackedRelayed is a 'sent' email the status sync has never been told
+// about, with what its last delivery attempt logged.
+type UntrackedRelayed struct {
+	ID       int64
+	Response string
+}
+
+// ListUntrackedRelayed returns the 'sent' emails that carry no provider
+// state, on domains that have a provider key, each with the response of its
+// last delivery attempt. It exists for delivery.BackfillRelayed: emails a
+// provider accepted before the status sync existed were marked with plain
+// MarkSent, so the only record of the provider's message id is that attempt's
+// response text. The caller decides from the response which of them were
+// relayed at all — an email on the same domain that went direct is in this
+// list too.
+func (s *Store) ListUntrackedRelayed() ([]UntrackedRelayed, error) {
+	rows, err := s.db.Query(`SELECT e.id, a.response FROM emails e
+		JOIN domains d ON d.id=e.domain_id AND d.provider_api_key<>''
+		JOIN delivery_attempts a ON a.id=(SELECT MAX(id) FROM delivery_attempts WHERE email_id=e.id)
+		WHERE e.status='sent' AND e.provider_status='' AND e.fallback=0
+		ORDER BY e.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UntrackedRelayed
+	for rows.Next() {
+		var u UntrackedRelayed
+		if err := rows.Scan(&u.ID, &u.Response); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// TrackRelayed hands an already-'sent' email to the status sync: what
+// MarkRelayed would have recorded had the sync existed when the provider
+// accepted it. Guarded on the email having no provider state, so it can never
+// reopen an outcome the sync already closed.
+func (s *Store) TrackRelayed(id int64, providerID, checkAt string) (bool, error) {
+	return changed(s.db.Exec(`UPDATE emails SET provider_message_id=?, provider_status='pending', provider_check_at=?
+		WHERE id=? AND status='sent' AND provider_status=''`, providerID, checkAt, id))
+}

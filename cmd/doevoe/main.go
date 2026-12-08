@@ -84,6 +84,13 @@ func main() {
 		hooks.KeyRevoked(name, domainName)
 	}
 
+	// Emails email.eu accepted before relaySync existed carry no provider
+	// state; this hands them to it, once. A failure only postpones it to the
+	// next start, so it never keeps the server from coming up.
+	if _, err := delivery.BackfillRelayed(s, time.Now()); err != nil {
+		slog.Error("relay backfill", "err", err)
+	}
+
 	checkDomain := func(ctx context.Context, d *store.Domain) dnscheck.Result {
 		pub, err := dkimkeys.PublicB64FromPrivatePEM(d.DKIMPrivateKey)
 		if err != nil {

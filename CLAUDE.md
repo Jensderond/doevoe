@@ -98,6 +98,10 @@ struct fields, not interfaces/DI framework):
     on both routes can't loop. An admin retry clears all of it and bumps `relay_seq`, which is
     in the provider's Idempotency-Key — without that the provider would replay the bounced
     message's acceptance and send nothing.
+  - `relaybackfill.go`: `BackfillRelayed` runs once per database at startup (flag in
+    `notify_state`) and hands emails the provider accepted before the sync existed to it,
+    recovering the provider's message id from the attempt-log response `EmailEU.Send` wrote —
+    so that response text is parsed, not just displayed.
   - `message.go` / `attachments.go`: builds and DKIM-signs the RFC 5322 message.
     The body is assembled as a MIME tree (`buildBody`) because attachments make
     the structure conditional: `text/*` alone, or `multipart/alternative`, wrapped
